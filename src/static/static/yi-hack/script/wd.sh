@@ -11,6 +11,11 @@ START_STOP_SCRIPT=$YI_HACK_PREFIX/script/service.sh
 #LOG_FILE="/tmp/sd/wd.log"
 LOG_FILE="/dev/null"
 LOGWIFI_FILE="/tmp/sd/hack_wififailsafe.log"
+LOGMQTT_FILE="/tmp/sd/hack_mqttwd.log"
+
+# mqttv4 writes its uptime here after each successful connect / ping
+MQTT_HEARTBEAT="/tmp/mqttv4.alive"
+MQTT_HEARTBEAT_MAX=300
 
 COUNTER=0
 COUNTER_LIMIT=10
@@ -182,6 +187,25 @@ check_mqtt()
 
     if [ $PS -eq 0 ]; then
         echo "check_mqtt failed, restart it!" >> $LOG_FILE
+        $START_STOP_SCRIPT mqtt start
+        return
+    fi
+
+    # Process alive but not talking to the broker: heartbeat too old.
+    # No file = mqttv4 without heartbeat support or MQTT disabled: skip.
+    [ -f $MQTT_HEARTBEAT ] || return
+    LAST=$(cat $MQTT_HEARTBEAT 2>/dev/null)
+    case $LAST in
+        ''|*[!0-9]*) return ;;
+    esac
+    NOW=$(cut -d. -f1 /proc/uptime)
+    AGE=$((NOW - LAST))
+    if [ $AGE -gt $MQTT_HEARTBEAT_MAX ]; then
+        echo "$(date): mqttv4 heartbeat ${AGE}s old, restarting mqttv4" >> "$LOGMQTT_FILE"
+        $START_STOP_SCRIPT mqtt stop
+        sleep 2
+        killall -9 mqttv4 2>/dev/null
+        rm -f $MQTT_HEARTBEAT
         $START_STOP_SCRIPT mqtt start
     fi
 }

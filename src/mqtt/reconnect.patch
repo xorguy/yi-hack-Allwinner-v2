@@ -1,0 +1,193 @@
+diff --git mqttv4.ori/include/mqtt.h mqttv4/include/mqtt.h
+index 77460a7..6d0b267 100644
+--- mqttv4.ori/include/mqtt.h
++++ mqttv4/include/mqtt.h
+@@ -27,6 +27,8 @@
+ #define RECONNECT_DELAY     3000
+ #define DEFAULT_CON_TIMEOUT 5000
+ #define DEFAULT_CMD_TIMEOUT 30000
++#define SEND_TIMEOUT_S      10
++#define HEARTBEAT_FILE      "/tmp/mqttv4.alive"
+ 
+ typedef struct
+ {
+diff --git mqttv4.ori/src/mqtt_wolf.c mqttv4/src/mqtt_wolf.c
+index ac8162c..f19fe9a 100644
+--- mqttv4.ori/src/mqtt_wolf.c
++++ mqttv4/src/mqtt_wolf.c
+@@ -1,6 +1,7 @@
+ #ifndef USE_MOSQUITTO
+ #include "mqtt.h"
+ #include <pthread.h>
++#include <time.h>
+ 
+ extern volatile sig_atomic_t run;
+ 
+@@ -36,6 +37,21 @@ struct net_ctx {
+ };
+ struct net_ctx ctx;
+ 
++/* Write the current uptime (seconds, same clock as /proc/uptime) to
++ * HEARTBEAT_FILE. wd.sh restarts mqttv4 when it gets too old. */
++static void mqtt_heartbeat(void)
++{
++    struct timespec ts;
++    FILE *f;
++
++    if (clock_gettime(CLOCK_BOOTTIME, &ts) != 0) return;
++    f = fopen(HEARTBEAT_FILE ".tmp", "w");
++    if (f == NULL) return;
++    fprintf(f, "%ld\n", (long) ts.tv_sec);
++    fclose(f);
++    rename(HEARTBEAT_FILE ".tmp", HEARTBEAT_FILE);
++}
++
+ static int net_connect(void *context, const char *host, word16 port, int timeout_ms)
+ {
+     (void)timeout_ms;
+@@ -60,6 +76,13 @@ static int net_connect(void *context, const char *host, word16 port, int timeout
+         return -2;
+     }
+ 
++    /* Bound blocking send() (and connect() on Linux): a publish on a
++     * half-open connection must not block for minutes */
++    struct timeval tv_snd;
++    tv_snd.tv_sec = SEND_TIMEOUT_S;
++    tv_snd.tv_usec = 0;
++    setsockopt(ctx->sockfd, SOL_SOCKET, SO_SNDTIMEO, &tv_snd, sizeof(tv_snd));
++
+     if (connect(ctx->sockfd, res->ai_addr, res->ai_addrlen) != 0) {
+         fprintf(stderr,  "Error in connect\n");
+         close(ctx->sockfd);
+@@ -77,9 +100,10 @@ static int net_write(void *context, const byte *buf, int buf_len, int timeout_ms
+ {
+     (void) timeout_ms;
+     struct net_ctx *ctx = (struct net_ctx *) context;
+-    int sent = send(ctx->sockfd, buf, buf_len, 0);
++    /* MSG_NOSIGNAL: a closed peer returns EPIPE instead of raising SIGPIPE */
++    int sent = send(ctx->sockfd, buf, buf_len, MSG_NOSIGNAL);
+     if (sent < 0) {
+-        fprintf(stderr, "Error in send\n");
++        fprintf(stderr, "Error in send (%d)\n", errno);
+     }
+ 
+     return sent;
+@@ -182,6 +206,10 @@ int init_mqtt(void)
+ 
+     conn_state = CONN_DISCONNECTED;
+ 
++    /* Fresh heartbeat at start, so a stale file left by a previous
++     * instance does not make wd.sh restart this one right away */
++    mqtt_heartbeat();
++
+     return 0;
+ }
+ 
+@@ -236,6 +264,8 @@ void mqtt_ping(void)
+     if (rc != MQTT_CODE_SUCCESS) {
+         fprintf(stderr, "Ping failed rc=%d, reconnect...\n", rc);
+         conn_state = CONN_DISCONNECTED;
++    } else {
++        mqtt_heartbeat();
+     }
+     pthread_mutex_unlock(&wolf_mtx);
+ }
+@@ -282,9 +312,12 @@ void mqtt_check_connection()
+     fprintf(stderr, "Connection down, reconnecting...\n");
+     MqttClient_Disconnect(&wolf_client);
+     MqttClient_NetDisconnect(&wolf_client);
++    pthread_mutex_unlock(&wolf_mtx);
++
++    /* Wait without holding the mutex, then try once; the main loop
++     * calls us again if this attempt fails */
+     usleep(RECONNECT_DELAY * 1000);
+     mqtt_connect();
+-    pthread_mutex_unlock(&wolf_mtx);
+ }
+ 
+ int mqtt_connect()
+@@ -324,38 +357,44 @@ int mqtt_connect()
+         wolf_connect.password = mqtt_conf->password;
+     }
+ 
++    /* Single attempt: the caller (main loop) retries. The mutex is not
++     * held between attempts, so the IPC thread is never blocked by a
++     * broker that is down. */
+     pthread_mutex_lock(&wolf_mtx);
+     conn_state = CONN_DISCONNECTED;
+ 
+-    do
+-    {
+-        if (!run) {
+-            pthread_mutex_unlock(&wolf_mtx);
+-            return -1;
+-        }
++    if (!run) {
++        pthread_mutex_unlock(&wolf_mtx);
++        return -1;
++    }
+ 
+-        /* Connect to broker with TLS */
+-        rc = MqttClient_NetConnect(&wolf_client, mqtt_conf->host, mqtt_conf->port,
+-            DEFAULT_CON_TIMEOUT, mqtt_conf->tls, mqtt_conf->tls==1? mqtt_tls_cb : NULL);
+-        if (rc != MQTT_CODE_SUCCESS) {
+-            fprintf(stderr, "MQTT socket connect error: %s (%d)\n",
+-                MqttClient_ReturnCodeToString(rc), rc);
+-            usleep(500*1000);
+-            continue;
+-        }
++    /* Connect to broker with TLS */
++    rc = MqttClient_NetConnect(&wolf_client, mqtt_conf->host, mqtt_conf->port,
++        DEFAULT_CON_TIMEOUT, mqtt_conf->tls, mqtt_conf->tls==1? mqtt_tls_cb : NULL);
++    if (rc != MQTT_CODE_SUCCESS) {
++        fprintf(stderr, "MQTT socket connect error: %s (%d)\n",
++            MqttClient_ReturnCodeToString(rc), rc);
++        MqttClient_NetDisconnect(&wolf_client);
++        pthread_mutex_unlock(&wolf_mtx);
++        return -1;
++    }
+ 
+-        rc = MqttClient_Connect(&wolf_client, &wolf_connect);
+-        if (rc != MQTT_CODE_SUCCESS) {
+-            fprintf(stderr, "MQTT connect error: %s (%d)\n",
+-                MqttClient_ReturnCodeToString(rc), rc);
+-            usleep(500*1000);
+-            continue;
+-        }
+-    } while(rc != MQTT_CODE_SUCCESS);
++    rc = MqttClient_Connect(&wolf_client, &wolf_connect);
++    if (rc != MQTT_CODE_SUCCESS) {
++        fprintf(stderr, "MQTT connect error: %s (%d)\n",
++            MqttClient_ReturnCodeToString(rc), rc);
++        /* Close the socket: wolfMQTT only opens a new one when its
++         * "connected" flag is cleared, which NetDisconnect does.
++         * Without this every retry reused the dead socket forever. */
++        MqttClient_NetDisconnect(&wolf_client);
++        pthread_mutex_unlock(&wolf_mtx);
++        return -1;
++    }
+ 
+     conn_state = CONN_CONNECTED;
+     last_ping = time(NULL);
+     send_birth_msg();
++    mqtt_heartbeat();
+ 
+     fprintf(stderr, "Connected!\n");
+     pthread_mutex_unlock(&wolf_mtx);
+diff --git mqttv4.ori/src/mqttv4.c mqttv4/src/mqttv4.c
+index 766c3f0..8f0dd45 100644
+--- mqttv4.ori/src/mqttv4.c
++++ mqttv4/src/mqttv4.c
+@@ -641,9 +641,9 @@ int main(int argc, char **argv)
+         if(ret!=0)
+             exit(EXIT_FAILURE);
+ 
+-        ret=mqtt_connect();
+-        if(ret!=0)
+-            exit(EXIT_FAILURE);
++        /* One attempt; if the broker is not reachable yet, the main
++         * loop keeps retrying while IPC events are already handled */
++        mqtt_connect();
+     }
+ 
+     ret=ipc_init();
