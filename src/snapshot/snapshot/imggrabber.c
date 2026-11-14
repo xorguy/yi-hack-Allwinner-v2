@@ -29,6 +29,7 @@
 #include <sys/time.h>
 #include <sys/resource.h>
 #include <getopt.h>
+#include <unistd.h>
 
 #ifdef HAVE_AV_CONFIG_H
 #undef HAVE_AV_CONFIG_H
@@ -49,6 +50,13 @@
 #define FRAME_OFFSET_TRY_1 300
 #define FRAME_OFFSET_TRY_2 368
 #define FRAME_HEADER_SIZE_AUTODETECT 0
+
+// Hard limit for a whole run: the kernel kills the process with SIGALRM
+// if it is still alive after this many seconds (stuck buffer walk, decode
+// or blocked stdout). Costs nothing while running.
+#define MAX_RUN_TIME_S 8
+// How long to wait for another running instance to finish (in 100 ms steps)
+#define WAIT_OTHER_STEPS 30
 
 #define BUF_OFFSET_Y20GA 300
 #define FRAME_HEADER_SIZE_Y20GA 22
@@ -228,7 +236,7 @@ sem_t *sem_fshare_write_lock = SEM_FAILED;
 unsigned char *cb_move(unsigned char *buf, int offset)
 {
     buf += offset;
-    if ((offset > 0) && (buf > addr + buf_size))
+    if ((offset > 0) && (buf >= addr + buf_size))
         buf -= (buf_size - buf_offset);
     if ((offset < 0) && (buf < addr + buf_offset))
         buf += (buf_size - buf_offset);
@@ -524,7 +532,16 @@ pid_t proc_find(const char* process_name, pid_t process_pid)
             if (fgets(buf, sizeof(buf), fp) != NULL) {
                 /* check the first token in the file, the program name */
                 char* first = strtok(buf, " ");
-                if ((strcmp(first, process_name) == 0) && ((pid_t) lpid != process_pid)) {
+                char* name;
+                if (first == NULL) {
+                    fclose(fp);
+                    continue;
+                }
+                /* compare basenames: callers use both "imggrabber" and
+                 * "/home/yi-hack/bin/imggrabber" */
+                name = strrchr(first, '/');
+                name = (name != NULL) ? name + 1 : first;
+                if ((strcmp(name, process_name) == 0) && ((pid_t) lpid != process_pid)) {
                     fclose(fp);
                     closedir(dir);
                     return (pid_t) lpid;
@@ -756,6 +773,9 @@ int main(int argc, char **argv)
 
     if (debug) fprintf(stderr, "Starting program\n");
 
+    // Never live longer than MAX_RUN_TIME_S, whatever we are stuck in
+    alarm(MAX_RUN_TIME_S);
+
     // Set low priority
 //    setpriority(PRIO_PROCESS, 0, 10);
 
@@ -773,9 +793,14 @@ int main(int argc, char **argv)
 
     // Check if the process is already running
     pid_t my_pid = getpid();
-    if (proc_find(basename(argv[0]), my_pid) != -1) {
-        fprintf(stderr, "Process is already running\n");
-        return 0;
+    char *my_name = basename(argv[0]);
+    int wait_steps = 0;
+    while (proc_find(my_name, my_pid) != -1) {
+        if (wait_steps++ >= WAIT_OTHER_STEPS) {
+            fprintf(stderr, "Process is already running\n");
+            return 0;
+        }
+        usleep(100000);
     }
 
     if (res == RESOLUTION_LOW) {
@@ -859,7 +884,7 @@ int main(int argc, char **argv)
                     frame_header_size = header_a2 - header_a1;
                     if (frame_header_size < 0)
                             frame_header_size += (buf_size - buf_offset);
-                    if ((frame_header_size < 0) && (frame_header_size > 40))
+                    if ((frame_header_size <= 0) || (frame_header_size > 40))
                         frame_header_size = FRAME_HEADER_SIZE_AUTODETECT;
                 }
             }
