@@ -212,6 +212,24 @@ check_mqtt()
 
 check_wifi()
 {
+    # Wired camera: if eth0 has link and an IP, keep Wi-Fi down and skip the
+    # Wi-Fi failsafe. Otherwise an unused wlan0 is seen as "connection lost",
+    # wifidhcp.sh is run every cycle and the camera reboots after 6 attempts.
+    if [ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" = "1" ] && \
+       ifconfig eth0 2>/dev/null | grep -q "inet addr:"; then
+        if ifconfig wlan0 2>/dev/null | grep -q "UP"; then
+            echo -e "$(date): eth0 has link, disabling wlan0" >> "$LOGWIFI_FILE"
+            killall -q wpa_supplicant
+            for P in $(ps | grep "[u]dhcpc -i wlan0" | sed 's/^ *\([0-9]*\).*/\1/'); do
+                kill $P
+            done
+            # Also removes the wlan0 connected and default routes
+            ifconfig wlan0 0.0.0.0 down
+        fi
+        WIFI_FAILSAFE_COUNTER=0
+        return 0
+    fi
+
     # Check WiFi connection using multiple methods for compatibility
     # Some camera models (e.g., r37gb) have broken wpa_cli that causes segfaults
 

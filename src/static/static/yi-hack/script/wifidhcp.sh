@@ -1,4 +1,8 @@
-killall udhcpc
+# Kill only the udhcpc of this interface: "killall udhcpc" would also kill the
+# client of the other interface (e.g. eth0 on a wired camera)
+for P in $(ps | grep "[u]dhcpc -i wlan0" | sed 's/^ *\([0-9]*\).*/\1/'); do
+    kill $P
+done
 HN="yi-hack"
 CONF_FILE="etc/system.conf"
 YI_HACK_PREFIX="/tmp/sd/yi-hack"
