@@ -19,10 +19,17 @@ if [ -z $STATIC_IP ] || [ -z $STATIC_MASK ]; then
     if [ -f /tmp/sd/yi-hack/etc/hostname ]; then
         HN=$(cat /tmp/sd/yi-hack/etc/hostname)
     fi
+    DHCP_SCRIPT=""
     if [ -f /backup/tools/default.script ]; then
-        udhcpc -i wlan0 -b -s /backup/tools/default.script -x hostname:$HN
+        DHCP_SCRIPT=/backup/tools/default.script
     elif [ -f /home/app/script/default.script ]; then
-        udhcpc -i wlan0 -b -s /home/app/script/default.script -x hostname:$HN
+        DHCP_SCRIPT=/home/app/script/default.script
+    fi
+    if [ ! -z $DHCP_SCRIPT ]; then
+        if [ "$(get_config DNS_DHCP_ONLY)" = "yes" ]; then
+            DHCP_SCRIPT=$YI_HACK_PREFIX/script/udhcpc_hook.sh
+        fi
+        udhcpc -i wlan0 -b -s $DHCP_SCRIPT -x hostname:$HN
     fi
 else
     ifconfig wlan0 $STATIC_IP netmask $STATIC_MASK
