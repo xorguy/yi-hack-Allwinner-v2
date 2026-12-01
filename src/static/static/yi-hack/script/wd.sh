@@ -17,6 +17,7 @@ COUNTER_LIMIT=10
 INTERVAL=10
 WIFI_FAILSAFE_COUNTER=0
 ETH_DOWN_COUNTER=0
+CLOUD_MISSING_COUNTER=0
 
 get_camera_config()
 {
@@ -200,6 +201,20 @@ check_eth()
            ! ps | grep -q "[u]dhcpc -i eth0"; then
             echo -e "$(date): eth0 has link, starting ethdhcp.sh" >> "$LOGWIFI_FILE"
             $YI_HACK_PREFIX/script/ethdhcp.sh
+        fi
+        # dispatch restarts cloud only after a Wi-Fi connection, which never
+        # happens on a wired camera: restart it here if it is gone
+        if [ "$(get_config DISABLE_CLOUD)" != "yes" ] && \
+           ifconfig eth0 | grep -q "inet addr:" && \
+           ! ps | grep -q "[.]/cloud"; then
+            CLOUD_MISSING_COUNTER=$((CLOUD_MISSING_COUNTER+1))
+            if [ $CLOUD_MISSING_COUNTER -ge 2 ]; then
+                echo -e "$(date): eth0 active and cloud not running, starting it" >> "$LOGWIFI_FILE"
+                (cd /home/app && ./cloud > /dev/null 2>&1 &)
+                CLOUD_MISSING_COUNTER=0
+            fi
+        else
+            CLOUD_MISSING_COUNTER=0
         fi
     elif ifconfig eth0 | grep -q "inet addr:" || ps | grep -q "[u]dhcpc -i eth0"; then
         ETH_DOWN_COUNTER=$((ETH_DOWN_COUNTER+1))

@@ -83,11 +83,19 @@ if [ -f /sys/class/net/eth0/carrier ]; then
             mount --bind $YI_HACK_PREFIX/script/$S /backup/tools/$S
         fi
     done
-    if [ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" = "1" ] && \
-       ! ps | grep -q "[u]dhcpc -i eth0"; then
-        log "eth0 has link, starting ethdhcp.sh"
-        $YI_HACK_PREFIX/script/ethdhcp.sh
-    fi
+    # Link negotiation may still be running: wait up to 10s in background
+    (
+        N=0
+        while [ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" != "1" ] && [ $N -lt 10 ]; do
+            sleep 1
+            N=$((N+1))
+        done
+        if [ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" = "1" ] && \
+           ! ps | grep -q "[u]dhcpc -i eth0"; then
+            log "eth0 has link, starting ethdhcp.sh"
+            $YI_HACK_PREFIX/script/ethdhcp.sh
+        fi
+    ) &
 fi
 
 if [[ $(get_config KERNEL_TUNING) == "yes" ]] ; then
