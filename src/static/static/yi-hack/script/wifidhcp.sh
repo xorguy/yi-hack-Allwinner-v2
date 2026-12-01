@@ -1,3 +1,9 @@
+# Wired camera (eth0 has carrier and an IP): do not bring up Wi-Fi DHCP
+if [ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" = "1" ] && \
+   ifconfig eth0 2>/dev/null | grep -q "inet addr:"; then
+    exit 0
+fi
+
 # Kill only the udhcpc of this interface: "killall udhcpc" would also kill the
 # client of the other interface (e.g. eth0 on a wired camera)
 for P in $(ps | grep "[u]dhcpc -i wlan0" | sed 's/^ *\([0-9]*\).*/\1/'); do

@@ -16,6 +16,7 @@ COUNTER=0
 COUNTER_LIMIT=10
 INTERVAL=10
 WIFI_FAILSAFE_COUNTER=0
+ETH_DOWN_COUNTER=0
 
 get_camera_config()
 {
@@ -186,6 +187,34 @@ check_mqtt()
     fi
 }
 
+check_eth()
+{
+    # Firmware 12.x dispatch never runs ethdhcp.sh, so manage eth0 here:
+    # - link up and no IP and no DHCP client: start ethdhcp.sh
+    # - link lost (2 checks in a row): release eth0 so Wi-Fi takes over
+    [ -f /sys/class/net/eth0/carrier ] || return 0
+
+    if [ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" = "1" ]; then
+        ETH_DOWN_COUNTER=0
+        if ! ifconfig eth0 | grep -q "inet addr:" && \
+           ! ps | grep -q "[u]dhcpc -i eth0"; then
+            echo -e "$(date): eth0 has link, starting ethdhcp.sh" >> "$LOGWIFI_FILE"
+            $YI_HACK_PREFIX/script/ethdhcp.sh
+        fi
+    elif ifconfig eth0 | grep -q "inet addr:" || ps | grep -q "[u]dhcpc -i eth0"; then
+        ETH_DOWN_COUNTER=$((ETH_DOWN_COUNTER+1))
+        if [ $ETH_DOWN_COUNTER -ge 2 ]; then
+            echo -e "$(date): eth0 link lost, releasing eth0" >> "$LOGWIFI_FILE"
+            for P in $(ps | grep "[u]dhcpc -i eth0" | sed 's/^ *\([0-9]*\).*/\1/'); do
+                kill $P
+            done
+            # Removes the eth0 connected and default routes
+            ifconfig eth0 0.0.0.0
+            ETH_DOWN_COUNTER=0
+        fi
+    fi
+}
+
 check_wifi()
 {
     # Wired camera: if eth0 has link and an IP, keep Wi-Fi down and skip the
@@ -193,14 +222,17 @@ check_wifi()
     # wifidhcp.sh is run every cycle and the camera reboots after 6 attempts.
     if [ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" = "1" ] && \
        ifconfig eth0 2>/dev/null | grep -q "inet addr:"; then
-        if ifconfig wlan0 2>/dev/null | grep -q "UP"; then
+        if ps | grep -q "[w]pa_supplicant" || \
+           ps | grep -q "[u]dhcpc -i wlan0" || \
+           ifconfig wlan0 2>/dev/null | grep -q "inet addr:"; then
             echo -e "$(date): eth0 has link, disabling wlan0" >> "$LOGWIFI_FILE"
             killall -q wpa_supplicant
             for P in $(ps | grep "[u]dhcpc -i wlan0" | sed 's/^ *\([0-9]*\).*/\1/'); do
                 kill $P
             done
-            # Also removes the wlan0 connected and default routes
-            ifconfig wlan0 0.0.0.0 down
+            # Removes the wlan0 connected and default routes. The interface is
+            # kept up: firmware 12.x dispatch expects wlan0 in "ifconfig".
+            ifconfig wlan0 0.0.0.0
         fi
         WIFI_FAILSAFE_COUNTER=0
         return 0
@@ -272,6 +304,13 @@ check_wifi()
             ifconfig wlan0 up
             sleep 1
 
+            # wpa_supplicant may have been stopped while the camera was wired
+            if ! ps | grep -q "[w]pa_supplicant" && \
+               [ -x /home/app/script/wificonnect.sh ]; then
+                echo -e "$(date): wpa_supplicant not running, starting it" >> "$LOGWIFI_FILE"
+                /home/app/script/wificonnect.sh
+            fi
+
             # Try wpa_cli reconfigure if available and working
             if [ -x /home/base/tools/wpa_cli ]; then
                 (sleep 2 && killall -9 wpa_cli 2>/dev/null) &
@@ -321,6 +360,7 @@ do
     fi
     check_rmm
     check_mqtt
+    check_eth
     check_wifi
 
     echo 1500 > /sys/class/net/eth0/mtu

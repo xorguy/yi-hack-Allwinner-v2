@@ -69,6 +69,27 @@ if [ -d /sys/class/net/wlan0/ ]; then
     echo 1500 > /sys/class/net/wlan0/mtu
 fi
 
+# Wired cameras: firmware 12.x dispatch never runs ethdhcp.sh and keeps
+# reconnecting Wi-Fi with killwifi.sh ("killall udhcpc", which kills the eth0
+# DHCP client too) and wificonnect.sh. Replace both with versions that leave
+# eth0 alone and skip Wi-Fi while eth0 has link and an IP (wd.sh manages eth0
+# DHCP from then on). They keep the stock behaviour otherwise.
+if [ -f /sys/class/net/eth0/carrier ]; then
+    for S in killwifi.sh wificonnect.sh; do
+        if [ -f /home/app/script/$S ] && ! grep -q " /home/app/script/$S " /proc/mounts; then
+            mount --bind $YI_HACK_PREFIX/script/$S /home/app/script/$S
+        fi
+        if [ -f /backup/tools/$S ] && ! grep -q " /backup/tools/$S " /proc/mounts; then
+            mount --bind $YI_HACK_PREFIX/script/$S /backup/tools/$S
+        fi
+    done
+    if [ "$(cat /sys/class/net/eth0/carrier 2>/dev/null)" = "1" ] && \
+       ! ps | grep -q "[u]dhcpc -i eth0"; then
+        log "eth0 has link, starting ethdhcp.sh"
+        $YI_HACK_PREFIX/script/ethdhcp.sh
+    fi
+fi
+
 if [[ $(get_config KERNEL_TUNING) == "yes" ]] ; then
     sysctl -w vm.oom_dump_tasks=0
     sysctl -w vm.vfs_cache_pressure=100
