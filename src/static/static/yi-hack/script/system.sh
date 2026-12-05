@@ -186,10 +186,20 @@ case $(get_config HTTPD_PORT) in
 esac
 
 log "Configuring cloudAPI"
-if [ ! -f $YI_HACK_PREFIX/bin/cloudAPI_real ]; then
-    cp $YI_PREFIX/cloudAPI $YI_HACK_PREFIX/bin/cloudAPI_real
+# Keep cloudAPI_real in sync with the stock binary: a cloud firmware update
+# replaces /home/app/cloudAPI, and an outdated copy breaks the cloud login
+# (the app can't connect to the camera). Skip if the wrapper is already
+# mounted, otherwise the wrapper itself would be copied.
+if ! grep -q " $YI_PREFIX/cloudAPI " /proc/mounts; then
+    if [ ! -f $YI_HACK_PREFIX/bin/cloudAPI_real ]; then
+        cp $YI_PREFIX/cloudAPI $YI_HACK_PREFIX/bin/cloudAPI_real
+    elif [ "$(md5sum < $YI_PREFIX/cloudAPI)" != "$(md5sum < $YI_HACK_PREFIX/bin/cloudAPI_real)" ]; then
+        log "Stock cloudAPI changed, updating cloudAPI_real"
+        mv $YI_HACK_PREFIX/bin/cloudAPI_real $YI_HACK_PREFIX/bin/cloudAPI_real.old
+        cp $YI_PREFIX/cloudAPI $YI_HACK_PREFIX/bin/cloudAPI_real
+    fi
+    mount --bind $YI_HACK_PREFIX/bin/cloudAPI $YI_PREFIX/cloudAPI
 fi
-mount --bind $YI_HACK_PREFIX/bin/cloudAPI $YI_PREFIX/cloudAPI
 
 log "Starting yi processes" 1
 if [[ $(get_config DISABLE_CLOUD) == "no" ]] ; then
